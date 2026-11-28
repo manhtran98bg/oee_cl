@@ -10,3 +10,4 @@ exports/
 logs/
 TestResults/
 tool/
+deploy/

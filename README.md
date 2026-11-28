@@ -102,6 +102,28 @@ Trang **Lịch sử** hiển thị 100 lượt gần nhất và chi tiết từn
 .\.dotnet\dotnet test Rostek.Gateway.sln --no-build
 ```
 
+### Build và chạy trên Ubuntu server
+
+Từ thư mục repository:
+
+```bash
+chmod +x scripts/build-server.sh scripts/run-server.sh
+./scripts/build-server.sh
+./scripts/run-server.sh
+```
+
+Script build chạy restore, build, test và publish vào `deploy/releases/<timestamp>`, sau đó cập nhật `deploy/current`. Dùng `RUN_TESTS=0` nếu cần bỏ qua test trong một lần build:
+
+```bash
+RUN_TESTS=0 ./scripts/build-server.sh
+```
+
+Script run chạy foreground; nhấn `Ctrl+C` để dừng. Cấu hình và SQLite tiếp tục nằm trong `~/.gateway`. Có thể override vị trí bằng biến môi trường:
+
+```bash
+ROSTEK_GATEWAY_HOME=/home/rostek/.gateway ./scripts/run-server.sh
+```
+
 ## Ghi chú vận hành
 
 - SQLite chỉ dùng local, không đặt file database trên network share.
