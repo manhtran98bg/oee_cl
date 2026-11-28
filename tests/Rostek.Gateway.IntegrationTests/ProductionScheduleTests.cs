@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -109,7 +110,17 @@ public sealed class ProductionScheduleTests
         var previous = await fixture.Oee.ProductionContexts.SingleAsync();
         previous.ServerOrderId = "SERVER-ORDER";
         previous.ExtraJson = "{\"batch\":\"A\"}";
-        var products = previous.ProductsJson;
+        var products = JsonNode.Parse(previous.ProductsJson)!.AsArray();
+        var oldProduct = products[0]!.AsObject();
+        oldProduct["oee_baseline_shot_ok_total"] = 10;
+        oldProduct["oee_baseline_shot_ng_total"] = 1;
+        oldProduct["oee_baseline_run_time_total_sec"] = 10;
+        oldProduct["oee_baseline_stop_time_total_sec"] = 0;
+        oldProduct["oee_baseline_error_time_total_sec"] = 0;
+        oldProduct["oee_segment_started_at"] = previous.ActivePeriodStartAt;
+        oldProduct["extra"] = JsonNode.Parse("{\"lot\":\"LOT-A\"}");
+        oldProduct["future_metadata"] = JsonNode.Parse("{\"version\":2}");
+        previous.ProductsJson = products.ToJsonString();
         var boundary = new PlcRawInterval
         {
             Machine = "M-1", ReadAt = fixture.Clock.Unix, ShotOkTotal = 20, ShotNgTotal = 2,
@@ -135,10 +146,16 @@ public sealed class ProductionScheduleTests
         var current = await fixture.Oee.ProductionContexts.SingleAsync();
         Assert.NotEqual(previous.SessionId, current.SessionId);
         Assert.Equal("SERVER-ORDER", current.ServerOrderId);
-        Assert.Equal(products, current.ProductsJson);
+        var currentProduct = JsonNode.Parse(current.ProductsJson)![0]!;
+        foreach (var field in new[] { "product_id", "mold_code", "gain", "cycle_time", "target", "quantity_update_source", "extra", "future_metadata" })
+            Assert.True(JsonNode.DeepEquals(oldProduct[field], currentProduct[field]), field);
+        Assert.Equal(20, currentProduct["oee_baseline_shot_ok_total"]!.GetValue<long>());
+        Assert.Equal(2, currentProduct["oee_baseline_shot_ng_total"]!.GetValue<long>());
+        Assert.Equal(fixture.Clock.Unix, currentProduct["oee_segment_started_at"]!.GetValue<long>());
         Assert.Equal(previous.ExtraJson, current.ExtraJson);
         Assert.Equal(boundary.Id, current.BaselineRawId);
         Assert.Equal(boundary.ShotOkTotal, current.BaselineShotOkTotal);
+        Assert.Equal(current.ProductsJson, (await fixture.Oee.ProductionPeriods.SingleAsync(period => period.PeriodId == current.SessionId)).ProductsJson);
         Assert.Equal(2, current.CurrentPlcPeriodIndex);
         Assert.Equal(fixture.Clock.Unix, current.ActivePeriodStartAt);
         var final = await fixture.Oee.ProductionMetrics.SingleAsync(metric => metric.IsFinal);
@@ -160,6 +177,97 @@ public sealed class ProductionScheduleTests
         Assert.Equal(34, final.ActualQty + metrics.Metrics.Single(metric => metric.BucketType == "session").ActualQty);
         await fixture.RestartAsync();
         Assert.Equal(22, fixture.QuantityCache.GetCompletedQty("M-1", "ORDER"));
+        var restarted = await fixture.Metrics.BuildAsync("GW", [nextRaw], nextRaw.ReadAt, default);
+        Assert.Equal(12, Assert.Single(restarted.Metrics, metric => metric.BucketType == "session").ActualQty);
+    }
+
+    [Fact]
+    public async Task Consecutive_rotations_use_each_boundary_once_and_keep_completed_order_total_after_restart()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.AddMachineAsync("M-1");
+        await fixture.StartAsync("M-1");
+        var previous = await fixture.Oee.ProductionContexts.SingleAsync();
+        previous.BaselineCapturedAt = fixture.Clock.Unix - 100;
+        previous.BaselineShotOkTotal = 1841;
+        previous.ProductsJson = """[{"product_id":"PRODUCT","gain":8,"cycle_time":22,"oee_baseline_shot_ok_total":1841,"oee_baseline_shot_ng_total":0}]""";
+        fixture.Oee.PlcRawIntervals.Add(new PlcRawInterval
+        {
+            Machine = "M-1", ReadAt = fixture.Clock.Unix, ShotOkTotal = 4329, RunState = "run"
+        });
+        await fixture.Oee.SaveChangesAsync();
+        fixture.ContextCache.Upsert(previous);
+        await fixture.SaveOnceAsync(ProductionScheduleTarget.All, []);
+        fixture.Clock.Advance(60);
+        await fixture.Runner.RunDueAsync(default);
+        Assert.Equal(19904, fixture.QuantityCache.GetCompletedQty("M-1", "ORDER"));
+
+        var raw = new PlcRawInterval
+        {
+            Machine = "M-1", ReadAt = fixture.Clock.Unix + 5, ShotOkTotal = 4330, RunState = "run"
+        };
+        fixture.Oee.PlcRawIntervals.Add(raw);
+        await fixture.Oee.SaveChangesAsync();
+        var first = await fixture.Metrics.BuildAsync("GW", [raw], raw.ReadAt, default);
+        Assert.Equal(8, Assert.Single(first.Metrics, metric => metric.BucketType == "session").ActualQty);
+
+        await fixture.SaveOnceAsync(ProductionScheduleTarget.All, []);
+        fixture.Clock.Advance(60);
+        await fixture.Runner.RunDueAsync(default);
+        var sessionId = (await fixture.Oee.ProductionContexts.SingleAsync()).SessionId;
+        Assert.Equal(19912, fixture.QuantityCache.GetCompletedQty("M-1", "ORDER"));
+        Assert.Equal(new long[] { 8, 19904 }, await fixture.Oee.ProductionMetrics
+            .Where(metric => metric.IsFinal && metric.BucketType == "session")
+            .OrderBy(metric => metric.ActualQty).Select(metric => metric.ActualQty).ToArrayAsync());
+
+        await fixture.RestartAsync();
+        await fixture.Runner.RunDueAsync(default);
+        Assert.Equal(sessionId, (await fixture.Oee.ProductionContexts.SingleAsync()).SessionId);
+        Assert.Equal(19912, fixture.QuantityCache.GetCompletedQty("M-1", "ORDER"));
+        var next = new PlcRawInterval
+        {
+            Machine = "M-1", ReadAt = fixture.Clock.Unix + 5, ShotOkTotal = 4332, RunState = "run"
+        };
+        fixture.Oee.PlcRawIntervals.Add(next);
+        await fixture.Oee.SaveChangesAsync();
+        var second = await fixture.Metrics.BuildAsync("GW", [next], next.ReadAt, default);
+        Assert.Equal(16, Assert.Single(second.Metrics, metric => metric.BucketType == "session").ActualQty);
+        Assert.Equal(4332, (await fixture.Oee.PlcRawIntervals.OrderByDescending(item => item.ReadAt).FirstAsync()).ShotOkTotal);
+    }
+
+    [Theory]
+    [InlineData("{invalid")]
+    [InlineData("{}")]
+    [InlineData("[null]")]
+    public async Task Invalid_product_json_rolls_back_rotation_without_losing_context_or_completed_quantity(string productsJson)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.AddMachineAsync("M-1");
+        await fixture.StartAsync("M-1");
+        var previous = await fixture.Oee.ProductionContexts.SingleAsync();
+        var sessionId = previous.SessionId;
+        previous.ProductsJson = productsJson;
+        await fixture.Oee.SaveChangesAsync();
+        fixture.ContextCache.Upsert(previous);
+        await fixture.SaveOnceAsync(ProductionScheduleTarget.All, []);
+        fixture.Clock.Advance(60);
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            await fixture.Runner.RunDueAsync(default);
+            fixture.Clock.Advance(5);
+        }
+
+        var current = await fixture.Oee.ProductionContexts.SingleAsync();
+        Assert.Equal(sessionId, current.SessionId);
+        Assert.Equal(productsJson, current.ProductsJson);
+        Assert.Equal(sessionId, fixture.ContextCache.GetActive("M-1", "ORDER")!.SessionId);
+        Assert.Equal("active", (await fixture.Oee.ProductionPeriods.SingleAsync()).Status);
+        Assert.Empty(await fixture.Oee.ProductionMetrics.ToListAsync());
+        Assert.Empty(await fixture.Oee.SyncOutboxMessages.ToListAsync());
+        Assert.Equal(0, fixture.QuantityCache.GetCompletedQty("M-1", "ORDER"));
+        var run = await fixture.Oee.ProductionScheduleMachineRuns.SingleAsync();
+        Assert.Equal("failed", run.Status);
+        Assert.Equal(3, run.Attempts);
     }
 
     [Fact]

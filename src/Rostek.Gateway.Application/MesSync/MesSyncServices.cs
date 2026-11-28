@@ -347,7 +347,8 @@ public sealed class ProductionCommandService(
             {
                 SessionId = $"SCH-{Guid.NewGuid():N}", Machine = previous.Machine, Status = "active",
                 OrderId = previous.OrderId, ServerOrderId = previous.ServerOrderId,
-                ProductsJson = previous.ProductsJson, ExtraJson = previous.ExtraJson,
+                ProductsJson = CreateRotatedSessionProducts(previous.ProductsJson, boundary, executedAt),
+                ExtraJson = previous.ExtraJson,
                 ActivePeriodStartAt = executedAt, UpdatedAt = executedAt,
                 CurrentPlcPeriodIndex = await repository.GetNextPlcPeriodIndexAsync(previous.Machine, previous.OrderId, cancellationToken)
             };
@@ -368,6 +369,38 @@ public sealed class ProductionCommandService(
             transitions.Add(new(previous.OrderId, previous.SessionId, next.SessionId));
         }
         return new(transitions, warnings.Count == 0 ? null : string.Join(" ", warnings));
+    }
+
+    private static string CreateRotatedSessionProducts(string productsJson, PlcRawInterval? boundary, long startedAt)
+    {
+        // Edit a separate JSON tree so metadata and extension fields survive the rotation.
+        var products = JsonNode.Parse(productsJson) as JsonArray
+            ?? throw new JsonException("Session products must be a JSON array.");
+        foreach (var node in products)
+        {
+            var product = node as JsonObject
+                ?? throw new JsonException("Session products must contain JSON objects.");
+            var isOee = NormalizeSource(product["quantity_update_source"]?.GetValue<string>()) == QuantityUpdateSources.Oee;
+            var baseline = isOee ? boundary : null;
+
+            // These totals belong to segments within one session, never to previous sessions.
+            product["oee_accumulated_shot_ok"] = 0;
+            product["oee_accumulated_shot_ng"] = 0;
+            product["oee_accumulated_run_time_sec"] = 0;
+            product["oee_accumulated_stop_time_sec"] = 0;
+            product["oee_accumulated_error_time_sec"] = 0;
+            product["oee_accumulated_production_time_sec"] = 0;
+            product["oee_baseline_shot_ok_total"] = baseline?.ShotOkTotal;
+            product["oee_baseline_shot_ng_total"] = baseline?.ShotNgTotal;
+            product["oee_baseline_captured_at"] = baseline?.ReadAt;
+            product["oee_baseline_run_time_total_sec"] = baseline?.RunTimeTotalSec;
+            product["oee_baseline_stop_time_total_sec"] = baseline?.StopTimeTotalSec;
+            product["oee_baseline_error_time_total_sec"] = baseline?.ErrorTimeTotalSec;
+            product["oee_segment_started_at"] = isOee ? startedAt : (long?)null;
+            product["oee_resumed_at"] = null;
+        }
+
+        return products.ToJsonString(JsonOptions);
     }
 
     private async Task EnqueueProductionMetricAsync(
