@@ -301,6 +301,39 @@ public interface IRealtimeSnapshotBuilder
         CancellationToken cancellationToken);
 }
 
+public interface INet100CounterResetService
+{
+    Task<IReadOnlyCollection<Rostek.Gateway.Domain.Entities.PlcRawInterval>> NormalizeAsync(
+        IReadOnlyCollection<Rostek.Gateway.Domain.Entities.PlcRawInterval> rawIntervals,
+        long createdAt,
+        CancellationToken cancellationToken);
+}
+
+public sealed class Net100CounterResetRecoveryState
+{
+    private readonly object _sync = new();
+    private readonly HashSet<string> _recoveredSessions = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool RequiresRecovery(string sessionId)
+    {
+        lock (_sync)
+        {
+            return !_recoveredSessions.Contains(sessionId);
+        }
+    }
+
+    public void MarkRecovered(IEnumerable<string> sessionIds)
+    {
+        lock (_sync)
+        {
+            foreach (var sessionId in sessionIds)
+            {
+                _recoveredSessions.Add(sessionId);
+            }
+        }
+    }
+}
+
 public interface IRealtimeSnapshotClient
 {
     Task SendAsync(RealtimeSnapshotBatchPayload payload, CancellationToken cancellationToken);

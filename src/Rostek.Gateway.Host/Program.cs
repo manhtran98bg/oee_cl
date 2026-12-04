@@ -51,6 +51,8 @@ builder.Services.AddScoped<IConfigurationImportExportService, ConfigurationImpor
 builder.Services.AddScoped<IDashboardService, DashboardService>();
 builder.Services.AddScoped<IRawDataCaptureService, RawDataCaptureService>();
 builder.Services.AddSingleton<IGatewayOeeTimerService, GatewayOeeTimerService>();
+builder.Services.AddSingleton<Net100CounterResetRecoveryState>();
+builder.Services.AddScoped<INet100CounterResetService, Net100CounterResetService>();
 builder.Services.AddScoped<IRealtimeSnapshotBuilder, RealtimeSnapshotBuilder>();
 builder.Services.AddScoped<IMachineStateEventBuilder, MachineStateEventBuilder>();
 builder.Services.AddScoped<IProductionMetricBuilder, ProductionMetricBuilder>();
@@ -81,8 +83,8 @@ builder.Services.AddHostedService<ProductionScheduleHostedService>();
 builder.Services.AddScoped<IMesEquipmentCatalogService, MesEquipmentCatalogService>();
 builder.Services.AddSingleton<IMesProductionOrderCache, MesProductionOrderCache>();
 builder.Services.AddScoped<IMesProductionOrderService, MesProductionOrderService>();
-builder.Services.AddHostedService<MesSyncHostedService>();
-builder.Services.AddHostedService<MesSyncOutboxHostedService>();
+builder.Services.AddHostedService<MesSyncProducerHostedService>();
+builder.Services.AddHostedService<MesSyncDispatcherHostedService>();
 
 var gatewayOptions = builder.Configuration.GetSection("Gateway").Get<GatewayOptions>() ?? new GatewayOptions();
 gatewayOptions.DataDirectory = ResolveGatewayPath(externalAppSettings.GatewayHomePath, gatewayOptions.DataDirectory, "data");

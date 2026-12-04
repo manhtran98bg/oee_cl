@@ -266,6 +266,21 @@ public sealed class EfCoreOeeLocalRepository(OeeDbContext dbContext) : IOeeLocal
             .OrderBy(item => item.ReadAt)
             .ToListAsync(cancellationToken);
 
+    public async Task<IReadOnlyList<PlcRawInterval>> ListRecentRawIntervalsAsync(
+        string machine,
+        int count,
+        CancellationToken cancellationToken)
+    {
+        var rows = await dbContext.PlcRawIntervals
+            .AsNoTracking()
+            .Where(item => item.Machine == machine)
+            .OrderByDescending(item => item.ReadAt)
+            .Take(Math.Max(1, count))
+            .ToListAsync(cancellationToken);
+        rows.Reverse();
+        return rows;
+    }
+
     public async Task<IReadOnlyList<ProductionPeriod>> ListProductionPeriodsByMachineOrderAsync(
         string machine,
         string orderId,

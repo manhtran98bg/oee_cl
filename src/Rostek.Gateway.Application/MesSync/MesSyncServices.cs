@@ -9,6 +9,7 @@ using Microsoft.Extensions.Options;
 using Rostek.Gateway.Application.Oee;
 using Rostek.Gateway.Application.Ports;
 using Rostek.Gateway.Application.Scheduling;
+using Rostek.Gateway.Contracts.Configuration;
 using Rostek.Gateway.Contracts.Runtime;
 using Rostek.Gateway.Domain.Entities;
 
@@ -829,6 +830,310 @@ public sealed class ProductionQuantitySourceService(
         new(eventCode, false, new ProductionQuantitySourceError(code, message));
 }
 
+internal sealed record Net100CounterResetTransition(
+    PlcRawInterval Previous,
+    PlcRawInterval Candidate,
+    PlcRawInterval Confirmation);
+
+internal sealed record Net100CounterResetCandidate(
+    PlcRawInterval Previous,
+    PlcRawInterval Candidate);
+
+internal sealed record Net100CounterSequenceAnalysis(
+    long Delta,
+    bool IsValid,
+    IReadOnlyList<Net100CounterResetTransition> ConfirmedResets,
+    Net100CounterResetCandidate? PendingReset);
+
+internal static class Net100ShotCounterSequence
+{
+    private const long ResetStartMaximum = 10;
+    private const long ResetMinimumDrop = 10;
+
+    public static Net100CounterSequenceAnalysis Analyze(IReadOnlyCollection<PlcRawInterval> rawIntervals)
+    {
+        var rows = rawIntervals
+            .GroupBy(item => item.ReadAt)
+            .Select(group => group.Last())
+            .OrderBy(item => item.ReadAt)
+            .ToArray();
+        if (rows.Length < 2)
+        {
+            return new Net100CounterSequenceAnalysis(0, true, [], null);
+        }
+
+        var confirmed = new List<Net100CounterResetTransition>();
+        Net100CounterResetCandidate? pending = null;
+        var previous = rows[0];
+        var delta = 0L;
+        var isValid = true;
+
+        for (var index = 1; index < rows.Length; index++)
+        {
+            var current = rows[index];
+            if (pending is not null)
+            {
+                if (IsConfirmation(pending, current))
+                {
+                    delta = checked(delta + current.ShotOkTotal);
+                    confirmed.Add(new Net100CounterResetTransition(
+                        pending.Previous,
+                        pending.Candidate,
+                        current));
+                    previous = current;
+                    pending = null;
+                    continue;
+                }
+
+                if (current.ShotOkTotal >= pending.Previous.ShotOkTotal)
+                {
+                    delta = checked(delta + current.ShotOkTotal - pending.Previous.ShotOkTotal);
+                    previous = current;
+                    pending = null;
+                    continue;
+                }
+
+                if (IsCandidate(pending.Previous, current))
+                {
+                    pending = new Net100CounterResetCandidate(pending.Previous, current);
+                    continue;
+                }
+
+                isValid = false;
+                previous = current;
+                pending = null;
+                continue;
+            }
+
+            if (current.ShotOkTotal >= previous.ShotOkTotal)
+            {
+                delta = checked(delta + current.ShotOkTotal - previous.ShotOkTotal);
+                previous = current;
+                continue;
+            }
+
+            if (IsCandidate(previous, current))
+            {
+                pending = new Net100CounterResetCandidate(previous, current);
+                continue;
+            }
+
+            isValid = false;
+            previous = current;
+        }
+
+        return new Net100CounterSequenceAnalysis(delta, isValid, confirmed, pending);
+    }
+
+    private static bool IsCandidate(PlcRawInterval previous, PlcRawInterval current) =>
+        current.ShotOkTotal is >= 0 and <= ResetStartMaximum &&
+        previous.ShotOkTotal - current.ShotOkTotal >= ResetMinimumDrop;
+
+    private static bool IsConfirmation(Net100CounterResetCandidate pending, PlcRawInterval current) =>
+        current.ShotOkTotal >= pending.Candidate.ShotOkTotal &&
+        current.ShotOkTotal < pending.Previous.ShotOkTotal;
+}
+
+public sealed class Net100CounterResetService(
+    IOeeLocalRepository repository,
+    IProductionContextCache productionContextCache,
+    IRuntimeConfigurationProvider runtimeConfigurationProvider,
+    Net100CounterResetRecoveryState recoveryState,
+    ILogger<Net100CounterResetService> logger) : INet100CounterResetService
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    public async Task<IReadOnlyCollection<PlcRawInterval>> NormalizeAsync(
+        IReadOnlyCollection<PlcRawInterval> rawIntervals,
+        long createdAt,
+        CancellationToken cancellationToken)
+    {
+        if (rawIntervals.Count == 0)
+        {
+            return rawIntervals;
+        }
+
+        var normalized = rawIntervals.ToList();
+        var currentByMachine = rawIntervals
+            .GroupBy(item => item.Machine, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                group => group.Key,
+                group => group.OrderByDescending(item => item.ReadAt).First(),
+                StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (machineCode, currentRaw) in currentByMachine)
+        {
+            if (!runtimeConfigurationProvider.Current.Machines.TryGetValue(machineCode, out var machine) ||
+                !Net100Configuration.IsProtocol(machine.Protocol))
+            {
+                continue;
+            }
+
+            var contexts = productionContextCache.GetCapturableByMachine(machineCode);
+            if (contexts.Count == 0)
+            {
+                continue;
+            }
+
+            var requiresRecovery = contexts.Any(context => recoveryState.RequiresRecovery(context.SessionId));
+            IReadOnlyList<PlcRawInterval> rows;
+            if (requiresRecovery)
+            {
+                var scanStart = contexts
+                    .Select(context => context.BaselineCapturedAt > 0
+                        ? context.BaselineCapturedAt
+                        : context.ActivePeriodStartAt)
+                    .DefaultIfEmpty(currentRaw.ReadAt)
+                    .Min();
+                rows = await repository.ListRawIntervalsAsync(
+                    machineCode,
+                    scanStart,
+                    currentRaw.ReadAt,
+                    cancellationToken);
+            }
+            else
+            {
+                rows = await repository.ListRecentRawIntervalsAsync(machineCode, 3, cancellationToken);
+            }
+
+            var analysis = Net100ShotCounterSequence.Analyze(rows);
+            if (analysis.ConfirmedResets.Count > 0)
+            {
+                await ApplyConfirmedResetsAsync(
+                    contexts,
+                    analysis.ConfirmedResets,
+                    createdAt,
+                    cancellationToken);
+            }
+
+            if (analysis.PendingReset is { } pending &&
+                pending.Candidate.ReadAt == currentRaw.ReadAt)
+            {
+                var index = normalized.FindIndex(item =>
+                    item.Machine.Equals(machineCode, StringComparison.OrdinalIgnoreCase) &&
+                    item.ReadAt == currentRaw.ReadAt);
+                if (index >= 0)
+                {
+                    normalized[index] = CloneWithShotOk(currentRaw, pending.Previous.ShotOkTotal);
+                }
+
+                logger.LogInformation(
+                    "NET100 shot counter reset candidate. Machine={Machine}, Previous={Previous}, Current={Current}, ReadAt={ReadAt}",
+                    machineCode,
+                    pending.Previous.ShotOkTotal,
+                    pending.Candidate.ShotOkTotal,
+                    pending.Candidate.ReadAt);
+            }
+
+            if (requiresRecovery)
+            {
+                recoveryState.MarkRecovered(contexts.Select(context => context.SessionId));
+            }
+        }
+
+        return normalized;
+    }
+
+    private async Task ApplyConfirmedResetsAsync(
+        IReadOnlyCollection<ProductionContext> contexts,
+        IReadOnlyCollection<Net100CounterResetTransition> resets,
+        long createdAt,
+        CancellationToken cancellationToken)
+    {
+        foreach (var context in contexts)
+        {
+            List<OeeProductDefinition> products;
+            try
+            {
+                products = JsonSerializer.Deserialize<List<OeeProductDefinition>>(context.ProductsJson, JsonOptions) ?? [];
+            }
+            catch (JsonException exception)
+            {
+                logger.LogWarning(
+                    exception,
+                    "Cannot compensate NET100 counter reset because products JSON is invalid. Machine={Machine}, OrderId={OrderId}, SessionId={SessionId}",
+                    context.Machine,
+                    context.OrderId,
+                    context.SessionId);
+                continue;
+            }
+
+            var changed = false;
+            foreach (var product in products.Where(item => item.IsOeeQuantitySource))
+            {
+                var baseline = product.OeeBaselineShotOkTotal ?? context.BaselineShotOkTotal;
+                var baselineAt = product.OeeBaselineCapturedAt ?? context.BaselineCapturedAt;
+
+                foreach (var reset in resets.OrderBy(item => item.Candidate.ReadAt))
+                {
+                    if (reset.Candidate.ReadAt <= baselineAt)
+                    {
+                        continue;
+                    }
+
+                    var oldSegment = reset.Previous.ShotOkTotal - baseline;
+                    if (oldSegment < 0)
+                    {
+                        logger.LogWarning(
+                            "NET100 shot counter reset compensation skipped because the old segment is negative. Machine={Machine}, OrderId={OrderId}, SessionId={SessionId}, Baseline={Baseline}, Previous={Previous}",
+                            context.Machine,
+                            context.OrderId,
+                            context.SessionId,
+                            baseline,
+                            reset.Previous.ShotOkTotal);
+                        continue;
+                    }
+
+                    product.OeeAccumulatedShotOk = checked(
+                        product.OeeAccumulatedShotOk + oldSegment + reset.Confirmation.ShotOkTotal);
+                    product.OeeBaselineShotOkTotal = reset.Confirmation.ShotOkTotal;
+                    product.OeeBaselineCapturedAt = reset.Confirmation.ReadAt;
+                    baseline = reset.Confirmation.ShotOkTotal;
+                    baselineAt = reset.Confirmation.ReadAt;
+                    changed = true;
+
+                    logger.LogInformation(
+                        "NET100 shot counter reset confirmed. Machine={Machine}, PreviousRaw={PreviousRaw}, ResetRaw={ResetRaw}, ConfirmRaw={ConfirmRaw}, OrderId={OrderId}, SessionId={SessionId}, AccumulatedShotOk={AccumulatedShotOk}",
+                        context.Machine,
+                        reset.Previous.ShotOkTotal,
+                        reset.Candidate.ShotOkTotal,
+                        reset.Confirmation.ShotOkTotal,
+                        context.OrderId,
+                        context.SessionId,
+                        product.OeeAccumulatedShotOk);
+                }
+            }
+
+            if (!changed)
+            {
+                continue;
+            }
+
+            context.ProductsJson = JsonSerializer.Serialize(products, JsonOptions);
+            context.UpdatedAt = createdAt;
+            await repository.SaveProductionContextAsync(context, cancellationToken);
+            productionContextCache.Upsert(context);
+        }
+    }
+
+    private static PlcRawInterval CloneWithShotOk(PlcRawInterval source, long shotOkTotal) =>
+        new()
+        {
+            Id = source.Id,
+            Machine = source.Machine,
+            ReadAt = source.ReadAt,
+            PlcPeriodIndex = source.PlcPeriodIndex,
+            RunState = source.RunState,
+            PeriodActive = source.PeriodActive,
+            ShotOkTotal = shotOkTotal,
+            ShotNgTotal = source.ShotNgTotal,
+            RunTimeTotalSec = source.RunTimeTotalSec,
+            StopTimeTotalSec = source.StopTimeTotalSec,
+            ErrorTimeTotalSec = source.ErrorTimeTotalSec,
+            CycleTimeMs = source.CycleTimeMs
+        };
+}
+
 public sealed class RealtimeSnapshotBuilder(
     IOeeLocalRepository repository,
     IProductionContextCache productionContextCache,
@@ -1239,7 +1544,8 @@ public sealed class OeeLocalProcessingService(
     IRealtimeSnapshotBuilder snapshotBuilder,
     IMachineStateEventBuilder stateEventBuilder,
     IProductionMetricBuilder productionMetricBuilder,
-    ILogger<OeeLocalProcessingService> logger) : IOeeLocalProcessingService
+    ILogger<OeeLocalProcessingService> logger,
+    INet100CounterResetService? counterResetService = null) : IOeeLocalProcessingService
 {
     private static readonly JsonSerializerOptions PayloadJsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -1265,8 +1571,11 @@ public sealed class OeeLocalProcessingService(
         long createdAt,
         CancellationToken cancellationToken)
     {
-        var stateEvents = await stateEventBuilder.BuildAsync(gatewayId, rawIntervals, createdAt, cancellationToken);
-        var snapshot = await snapshotBuilder.BuildAsync(gatewayId, rawIntervals, createdAt, cancellationToken);
+        var calculationRawIntervals = counterResetService is null
+            ? rawIntervals
+            : await counterResetService.NormalizeAsync(rawIntervals, createdAt, cancellationToken);
+        var stateEvents = await stateEventBuilder.BuildAsync(gatewayId, calculationRawIntervals, createdAt, cancellationToken);
+        var snapshot = await snapshotBuilder.BuildAsync(gatewayId, calculationRawIntervals, createdAt, cancellationToken);
         var current = options.Value;
         var messages = new List<SyncOutboxMessage>();
 
@@ -1326,7 +1635,10 @@ public sealed class OeeLocalProcessingService(
         long createdAt,
         CancellationToken cancellationToken)
     {
-        var result = await productionMetricBuilder.BuildAsync(gatewayId, rawIntervals, createdAt, cancellationToken);
+        var calculationRawIntervals = counterResetService is null
+            ? rawIntervals
+            : await counterResetService.NormalizeAsync(rawIntervals, createdAt, cancellationToken);
+        var result = await productionMetricBuilder.BuildAsync(gatewayId, calculationRawIntervals, createdAt, cancellationToken);
         if (!options.Value.ProductionMetricsEnabled || result.Metrics.Count == 0)
         {
             return result;
@@ -1417,7 +1729,8 @@ public sealed class ProductionMetricBuilder(
     IOeeLocalRepository repository,
     IProductionContextCache productionContextCache,
     IOptions<MesSyncOptions> options,
-    ILogger<ProductionMetricBuilder> logger) : IProductionMetricBuilder
+    ILogger<ProductionMetricBuilder> logger,
+    IRuntimeConfigurationProvider? runtimeConfigurationProvider = null) : IProductionMetricBuilder
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -1634,6 +1947,20 @@ public sealed class ProductionMetricBuilder(
             return null;
         }
 
+        long? shotOkDeltaOverride = null;
+        if (runtimeConfigurationProvider is not null &&
+            runtimeConfigurationProvider.Current.Machines.TryGetValue(context.Machine, out var machine) &&
+            Net100Configuration.IsProtocol(machine.Protocol))
+        {
+            var counterAnalysis = Net100ShotCounterSequence.Analyze(rawItems);
+            if (!counterAnalysis.IsValid)
+            {
+                return null;
+            }
+
+            shotOkDeltaOverride = counterAnalysis.Delta;
+        }
+
         return TryBuildMetric(
             gatewayId,
             bucketType,
@@ -1649,7 +1976,8 @@ public sealed class ProductionMetricBuilder(
             baseline.StopTimeTotalSec,
             baseline.ErrorTimeTotalSec,
             createdAt,
-            productionTimeOverride: Math.Max(0, effectiveEnd - effectiveStart));
+            productionTimeOverride: Math.Max(0, effectiveEnd - effectiveStart),
+            shotOkDeltaOverride: shotOkDeltaOverride);
     }
 
     private static ProductionMetric? TryBuildMetric(
@@ -1672,9 +2000,10 @@ public sealed class ProductionMetricBuilder(
         long accumulatedShotNg = 0,
         long accumulatedRunTime = 0,
         long accumulatedStopTime = 0,
-        long accumulatedErrorTime = 0)
+        long accumulatedErrorTime = 0,
+        long? shotOkDeltaOverride = null)
     {
-        var goodQty = accumulatedShotOk + currentRaw.ShotOkTotal - baselineShotOk;
+        var goodQty = accumulatedShotOk + (shotOkDeltaOverride ?? currentRaw.ShotOkTotal - baselineShotOk);
         var ngQty = accumulatedShotNg + currentRaw.ShotNgTotal - baselineShotNg;
         var runTime = accumulatedRunTime + currentRaw.RunTimeTotalSec - baselineRunTime;
         var stopTime = accumulatedStopTime + currentRaw.StopTimeTotalSec - baselineStopTime;

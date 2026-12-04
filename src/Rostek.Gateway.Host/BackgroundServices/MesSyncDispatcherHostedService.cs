@@ -4,12 +4,12 @@ using Rostek.Gateway.Host.Options;
 
 namespace Rostek.Gateway.Host.BackgroundServices;
 
-public sealed class MesSyncOutboxHostedService(
+public sealed class MesSyncDispatcherHostedService(
     IOptions<MesSyncOptions> options,
     IOptions<GatewayOptions> gatewayOptions,
     IServiceScopeFactory scopeFactory,
     IRealtimeSnapshotSyncStatusStore statusStore,
-    ILogger<MesSyncOutboxHostedService> logger) : BackgroundService
+    ILogger<MesSyncDispatcherHostedService> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

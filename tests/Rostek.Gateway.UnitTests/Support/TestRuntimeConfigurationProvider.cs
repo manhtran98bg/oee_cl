@@ -6,8 +6,13 @@ namespace Rostek.Gateway.UnitTests.Support;
 public sealed class TestRuntimeConfigurationProvider : IRuntimeConfigurationProvider
 {
     public TestRuntimeConfigurationProvider(params (string MachineCode, bool Enabled)[] machines)
+        : this("OPCUA", machines)
     {
-        var configurations = machines.Select(machine => CreateMachine(machine.MachineCode, machine.Enabled))
+    }
+
+    public TestRuntimeConfigurationProvider(string protocol, params (string MachineCode, bool Enabled)[] machines)
+    {
+        var configurations = machines.Select(machine => CreateMachine(machine.MachineCode, machine.Enabled, protocol))
             .ToDictionary(machine => machine.MachineCode, StringComparer.OrdinalIgnoreCase);
         Current = new RuntimeConfiguration(1, DateTimeOffset.UtcNow, configurations);
     }
@@ -20,15 +25,15 @@ public sealed class TestRuntimeConfigurationProvider : IRuntimeConfigurationProv
         return Task.CompletedTask;
     }
 
-    private static EffectiveMachineConfiguration CreateMachine(string machineCode, bool enabled) =>
+    private static EffectiveMachineConfiguration CreateMachine(string machineCode, bool enabled, string protocol) =>
         new(
             Guid.NewGuid(),
             machineCode,
             machineCode,
-            "OPCUA",
+            protocol,
             enabled,
             new EffectiveConnectionConfiguration(
-                "OPCUA",
+                protocol,
                 null,
                 null,
                 "opc.tcp://localhost:4840",

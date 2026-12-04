@@ -170,6 +170,17 @@ public sealed class InMemoryOeeLocalRepository : IOeeLocalRepository
             .OrderBy(item => item.ReadAt)
             .ToList());
 
+    public Task<IReadOnlyList<PlcRawInterval>> ListRecentRawIntervalsAsync(
+        string machine,
+        int count,
+        CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<PlcRawInterval>>(RawIntervals
+            .Where(item => item.Machine.Equals(machine, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(item => item.ReadAt)
+            .Take(Math.Max(1, count))
+            .OrderBy(item => item.ReadAt)
+            .ToList());
+
     public Task<IReadOnlyList<ProductionPeriod>> ListProductionPeriodsByMachineOrderAsync(string machine, string orderId, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<ProductionPeriod>>(Periods
             .Where(item =>
