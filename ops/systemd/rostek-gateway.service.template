@@ -1,0 +1,33 @@
+[Unit]
+Description=Rostek Industrial Gateway
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+Group=@SERVICE_GROUP@
+WorkingDirectory=@APP_DIR@
+Environment=HOME=@SERVICE_HOME@
+Environment=ROSTEK_GATEWAY_HOME=@GATEWAY_HOME@
+Environment=ASPNETCORE_ENVIRONMENT=Production
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+Environment=DOTNET_NOLOGO=1
+UMask=0077
+ExecStartPre=/usr/bin/test -f @APP_DLL@
+ExecStart=@DOTNET_BIN@ @APP_DLL@
+Restart=always
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=45
+KillSignal=SIGTERM
+SyslogIdentifier=rostek-gateway
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

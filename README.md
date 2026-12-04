@@ -124,6 +124,27 @@ Script run chạy foreground; nhấn `Ctrl+C` để dừng. Cấu hình và SQLi
 ROSTEK_GATEWAY_HOME=/home/rostek/.gateway ./scripts/run-server.sh
 ```
 
+### Chạy tự động bằng systemd
+
+Sau khi build thành công, cài service một lần:
+
+```bash
+chmod +x scripts/install-systemd.sh
+./scripts/install-systemd.sh
+sudo systemctl start rostek-gateway
+```
+
+Các lệnh vận hành thường dùng:
+
+```bash
+sudo systemctl status rostek-gateway
+sudo systemctl restart rostek-gateway
+sudo systemctl stop rostek-gateway
+sudo journalctl -u rostek-gateway -f
+```
+
+Service được enable để tự khởi động cùng Ubuntu. Sau khi chạy lại `build-server.sh`, dùng `sudo systemctl restart rostek-gateway` để chuyển sang release mới trong `deploy/current`.
+
 ## Ghi chú vận hành
 
 - SQLite chỉ dùng local, không đặt file database trên network share.
